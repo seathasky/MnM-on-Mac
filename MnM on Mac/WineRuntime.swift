@@ -207,6 +207,25 @@ enum WineRuntime {
         }
     }
 
+    static func linkSystemArialFonts(in prefix: URL, from supplementalFonts: URL = URL(
+        fileURLWithPath: "/System/Library/Fonts/Supplemental", isDirectory: true
+    )) {
+        var fonts = prefix
+        for component in ["drive_c", "windows", "Fonts"] {
+            fonts = fonts.appendingPathComponent(component, isDirectory: true)
+            guard let values = try? fonts.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink == false else { return }
+        }
+
+        let manager = FileManager.default
+        for name in ["Arial.ttf", "Arial Bold.ttf", "Arial Italic.ttf", "Arial Bold Italic.ttf"] {
+            let source = supplementalFonts.appendingPathComponent(name)
+            guard manager.isReadableFile(atPath: source.path) else { continue }
+            // Link to the Mac's own copy. An existing Wine font takes precedence.
+            try? manager.createSymbolicLink(at: fonts.appendingPathComponent(name), withDestinationURL: source)
+        }
+    }
+
     static func prepareGraphicsBackend(_ backend: GraphicsBackend, paths: WinePaths) throws {
         guard backend != .metal else { return }
         if backend == .d3dMetal {
@@ -489,8 +508,6 @@ enum GameSession {
         let showHUD = ProcessInfo.processInfo.environment["MNM_GRAPHICS_HUD"] == "1"
         let metalFXUpscaling = graphicsBackend == .metal && ProcessInfo.processInfo.environment["MNM_METALFX_UPSCALING"] == "1"
         try WineRuntime.prepareGraphicsBackend(graphicsBackend, paths: paths)
-        let accessibilityAllowed = ProcessInfo.processInfo.environment["MNM_GRAPHICS_MOUSE_LOOK_FIX"] == "1"
-        try? WineRuntime.configureD3DMetalMouseLook(graphicsBackend, paths: paths, accessibilityAllowed: accessibilityAllowed)
         let target: URL
         switch graphicsBackend {
         case .metal: target = paths.prefix
@@ -498,6 +515,9 @@ enum GameSession {
         case .kosmicKrisp: target = paths.kosmicKrispPrefix
         case .d3dMetal: target = paths.d3dMetalPrefix
         }
+        WineRuntime.linkSystemArialFonts(in: target)
+        let accessibilityAllowed = ProcessInfo.processInfo.environment["MNM_GRAPHICS_MOUSE_LOOK_FIX"] == "1"
+        try? WineRuntime.configureD3DMetalMouseLook(graphicsBackend, paths: paths, accessibilityAllowed: accessibilityAllowed)
         _ = try? WineGamePreferences.reconcile(into: target, prefixes: [paths.prefix, paths.dxvkPrefix, paths.kosmicKrispPrefix, paths.d3dMetalPrefix])
         let process = Process()
         process.executableURL = wine

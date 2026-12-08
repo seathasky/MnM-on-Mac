@@ -85,6 +85,28 @@ import Foundation
             print("PASS \(backend.rawValue) first setup, healthy prefix, stale/missing DLL repair, AppData backup, and failure safety")
         }
 
+        let supplemental = root.appendingPathComponent("Supplemental")
+        let regular = supplemental.appendingPathComponent("Arial.ttf")
+        let italic = supplemental.appendingPathComponent("Arial Italic.ttf")
+        let bold = supplemental.appendingPathComponent("Arial Bold.ttf")
+        for source in [regular, italic, bold] { try put(Data(source.lastPathComponent.utf8), at: source) }
+
+        for prefix in [paths.prefix, paths.d3dMetalPrefix] {
+            let fonts = prefix.appendingPathComponent("drive_c/windows/Fonts")
+            let existing = fonts.appendingPathComponent("Arial Italic.ttf")
+            let existingData = Data("existing italic".utf8)
+            try put(existingData, at: existing)
+            WineRuntime.linkSystemArialFonts(in: prefix, from: supplemental)
+            WineRuntime.linkSystemArialFonts(in: prefix, from: supplemental)
+            let regularTarget = try manager.destinationOfSymbolicLink(atPath: fonts.appendingPathComponent("Arial.ttf").path)
+            let boldTarget = try manager.destinationOfSymbolicLink(atPath: fonts.appendingPathComponent("Arial Bold.ttf").path)
+            let preservedItalic = try Data(contentsOf: existing)
+            precondition(regularTarget == regular.path && boldTarget == bold.path)
+            precondition(preservedItalic == existingData)
+            precondition(!manager.fileExists(atPath: fonts.appendingPathComponent("Arial Bold Italic.ttf").path))
+        }
+        print("System Arial links passed: existing prefixes, missing source, repeated launch and installed font preservation.")
+
         let fakeWine = paths.engine.appendingPathComponent("bin/wine")
         let recorder = #"""
         #!/bin/sh
