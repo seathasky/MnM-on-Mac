@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import CryptoKit
 import Darwin
 
 enum GraphicsBackend: String {
@@ -22,11 +23,18 @@ enum GraphicsBackend: String {
 
 struct WinePaths {
     let support: URL
+    private let engineOverride: URL?
+
+    init(support: URL, engine: URL? = nil) {
+        self.support = support
+        engineOverride = engine
+    }
+
     static var current: WinePaths {
         WinePaths(support: AppStorage.directory)
     }
     var runtime: URL { support.appendingPathComponent("Runtime/sikarugir-10.0_6-dxmt-0.80", isDirectory: true) }
-    var engine: URL { runtime.appendingPathComponent("engine", isDirectory: true) }
+    var engine: URL { engineOverride ?? runtime.appendingPathComponent("engine", isDirectory: true) }
     var libraries: URL { runtime.appendingPathComponent("Frameworks", isDirectory: true) }
     var dxvk: URL { runtime.appendingPathComponent("Graphics/dxvk-macos-1.10.3", isDirectory: true) }
     var dxvkPrefix: URL { support.appendingPathComponent("Prefix-DXVK", isDirectory: true) }
@@ -107,10 +115,82 @@ struct WinePaths {
 }
 
 enum WineRuntime {
+    static func sha256(of file: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
     static let bundleIdentifier = "local.mnm.wine.desktop-launcher"
     static let version = "sikarugir-10.0_6-dxmt-0.80"
     static let supportVersion = "Template-1.0.18"
     static let d3dMetalVersion = "d3dmetal-3.0-template-1.0.18"
+
+    static func prepareGameEngine(paths: WinePaths, bundledUser32: URL) throws -> WinePaths {
+        let user32 = "lib/wine/x86_64-windows/user32.dll"
+        let stockDigest = "52b981363ba79a50bcbe92fab041640630ee77806d99dbe29eb759c624c1323a"
+        let patchedDigest = "0737f3ccce6ec3ac1d155d3ccf64481b2d35e2d868080fa500f96451261ef426"
+        guard (try? sha256(of: paths.engine.appendingPathComponent(user32))) == stockDigest else {
+            throw PatcherSetupError.message("The installed Wine engine does not match Sikarugir 10.0_6. Use Set Up Wine to restore the supported game engine.")
+        }
+        guard (try? sha256(of: bundledUser32)) == patchedDigest else {
+            throw PatcherSetupError.message("The game cursor fix is missing or damaged. Restore the complete MnM on Mac app.")
+        }
+
+        let manager = FileManager.default
+        let parent = paths.runtime.deletingLastPathComponent()
+        let destination = parent.appendingPathComponent("\(version)-game-cursor-\(patchedDigest)", isDirectory: true)
+        func gamePaths(in directory: URL) -> WinePaths {
+            WinePaths(support: paths.support, engine: directory.appendingPathComponent("engine", isDirectory: true))
+        }
+        func isReady(_ candidate: WinePaths) -> Bool {
+            candidate.wine != nil && candidate.wineLibrary != nil &&
+            manager.isExecutableFile(atPath: candidate.engine.appendingPathComponent("bin/wineserver").path) &&
+            (try? sha256(of: candidate.engine.appendingPathComponent(user32))) == patchedDigest
+        }
+
+        let installed = gamePaths(in: destination)
+        if isReady(installed) { return installed }
+
+        let stage = parent.appendingPathComponent(".game-cursor-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: stage, withIntermediateDirectories: false)
+        defer { try? manager.removeItem(at: stage) }
+        let staged = gamePaths(in: stage)
+        try runQuiet(URL(fileURLWithPath: "/usr/bin/ditto"), [paths.engine.path, staged.engine.path],
+                     environment: [:], timeout: 180, step: "Copy game Wine engine", log: paths.setupLog)
+
+        let stagedUser32 = staged.engine.appendingPathComponent(user32)
+        let values = try stagedUser32.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        let expected = staged.engine.resolvingSymlinksInPath().appendingPathComponent(user32)
+        guard values.isRegularFile == true, values.isSymbolicLink == false,
+              stagedUser32.resolvingSymlinksInPath().path == expected.path else {
+            throw PatcherSetupError.message("The copied game Wine engine has an unexpected DLL layout.")
+        }
+        try Data(contentsOf: bundledUser32).write(to: stagedUser32, options: .atomic)
+        try manager.setAttributes([.posixPermissions: 0o644], ofItemAtPath: stagedUser32.path)
+        guard isReady(staged) else {
+            throw PatcherSetupError.message("The staged game Wine engine could not be verified.")
+        }
+
+        // Publish the complete copy at once. A failed copy leaves the cache untouched.
+        if isReady(installed) { return installed }
+        if manager.fileExists(atPath: destination.path) ||
+            (try? manager.destinationOfSymbolicLink(atPath: destination.path)) != nil {
+            let result = stage.path.withCString { stagedPath in
+                destination.path.withCString { destinationPath in
+                    renameatx_np(AT_FDCWD, stagedPath, AT_FDCWD, destinationPath, UInt32(RENAME_SWAP))
+                }
+            }
+            guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        } else {
+            do { try manager.moveItem(at: stage, to: destination) }
+            catch { if !isReady(installed) { throw error } }
+        }
+        return installed
+    }
+
     static var rosettaAvailable: Bool { RosettaSetup.available }
     static var readiness: String { readiness(requiringSavedLogin: true) }
     static func readiness(requiringSavedLogin: Bool) -> String {
@@ -500,9 +580,21 @@ enum GameSession {
     }
 
     static func makeProcess(paths: WinePaths, credential suppliedCredential: String? = nil, gameDirectory: URL? = nil) throws -> Process {
-        guard paths.initialized, let wine = paths.wine else { throw PatcherSetupError.message("Use Set Up Wine first.") }
+        guard paths.initialized else { throw PatcherSetupError.message("Use Set Up Wine first.") }
         guard let game = gameDirectory ?? paths.selectedGame else { throw PatcherSetupError.message("Install the game or choose its folder first.") }
         guard let credential = suppliedCredential ?? token(), isValid(credential) else { throw PatcherSetupError.message("Sign in again using Update / Log In.") }
+        let bridge = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        let resources = bridge.deletingLastPathComponent()
+        let contents = resources.deletingLastPathComponent()
+        let app = contents.deletingLastPathComponent()
+        guard bridge.lastPathComponent == "MnMGameBridge", resources.lastPathComponent == "Resources",
+              contents.lastPathComponent == "Contents", app.pathExtension == "app" else {
+            throw PatcherSetupError.message("The game launch helper must run from the complete MnM on Mac app.")
+        }
+        let bundledUser32 = resources.appendingPathComponent("LauncherCompatibilityAssets/GameCursor/x86_64-windows/user32.dll")
+        let gamePaths = try WineRuntime.prepareGameEngine(paths: paths, bundledUser32: bundledUser32)
+        guard let wine = gamePaths.wine else { throw PatcherSetupError.message("The staged game Wine executable is missing.") }
+
         let graphicsBackend = GraphicsBackend.requested
         let msyncEnabled = ProcessInfo.processInfo.environment["MNM_MSYNC"] != "0"
         let showHUD = ProcessInfo.processInfo.environment["MNM_GRAPHICS_HUD"] == "1"
@@ -517,21 +609,15 @@ enum GameSession {
         }
         WineRuntime.linkSystemArialFonts(in: target)
         let accessibilityAllowed = ProcessInfo.processInfo.environment["MNM_GRAPHICS_MOUSE_LOOK_FIX"] == "1"
-        try? WineRuntime.configureD3DMetalMouseLook(graphicsBackend, paths: paths, accessibilityAllowed: accessibilityAllowed)
+        try? WineRuntime.configureD3DMetalMouseLook(graphicsBackend, paths: gamePaths, accessibilityAllowed: accessibilityAllowed)
         _ = try? WineGamePreferences.reconcile(into: target, prefixes: [paths.prefix, paths.dxvkPrefix, paths.kosmicKrispPrefix, paths.d3dMetalPrefix])
         let process = Process()
         process.executableURL = wine
         process.currentDirectoryURL = game
-        var environment = WineRuntime.environment(paths: paths, graphicsBackend: graphicsBackend, showHUD: showHUD, msyncEnabled: msyncEnabled, metalFXUpscaling: metalFXUpscaling)
+        var environment = WineRuntime.environment(paths: gamePaths, graphicsBackend: graphicsBackend, showHUD: showHUD, msyncEnabled: msyncEnabled, metalFXUpscaling: metalFXUpscaling)
         environment.removeValue(forKey: "MNM_GAME_DOCK_PREFIX")
-        let bridge = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
-        let resources = bridge.deletingLastPathComponent()
-        let contents = resources.deletingLastPathComponent()
-        let app = contents.deletingLastPathComponent()
         let renderer = resources.appendingPathComponent("MnMLauncherRetina.dylib")
-        if bridge.lastPathComponent == "MnMGameBridge", resources.lastPathComponent == "Resources",
-           contents.lastPathComponent == "Contents", app.pathExtension == "app",
-           FileManager.default.isReadableFile(atPath: renderer.path) {
+        if FileManager.default.isReadableFile(atPath: renderer.path) {
             environment["DYLD_INSERT_LIBRARIES"] = renderer.path
             environment["MNM_GAME_DOCK_PREFIX"] = environment["WINEPREFIX"]
         }
