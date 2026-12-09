@@ -6,7 +6,6 @@
 //
 
 import Foundation
-import CryptoKit
 import Darwin
 
 struct RuntimeAsset {
@@ -298,11 +297,7 @@ struct WineInstaller {
     }
 
     static func verify(_ file: URL, digest: String) throws {
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        var hash = SHA256()
-        while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
-        let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let actual = try WineRuntime.sha256(of: file)
         guard actual == digest else { throw PatcherSetupError.message("The runtime checksum did not match. The download was not installed.") }
     }
 

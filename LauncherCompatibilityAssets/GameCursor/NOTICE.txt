@@ -1,0 +1,11 @@
+This directory contains a modified build of Wine 10.0 user32.dll (x86-64).
+Wine's authors license this library under the GNU Lesser General Public
+License, version 2.1 or, at your option, any later version. See COPYING.LIB.
+
+Corresponding source:
+https://codeload.github.com/wine-mirror/wine/tar.gz/refs/tags/wine-10.0
+
+The patch and build instructions are in the MnM-on-Mac source tree under
+LauncherCompatibility/wine-cursor-color-resize.patch and
+LauncherCompatibility/build_cursor_dll.sh.
+https://github.com/seathasky/MnM-on-Mac

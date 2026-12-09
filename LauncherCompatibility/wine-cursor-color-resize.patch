@@ -1,0 +1,164 @@
+diff --git a/dlls/user32/cursoricon.c b/dlls/user32/cursoricon.c
+index 0bfaca1..1ae005f 100644
+--- a/dlls/user32/cursoricon.c
++++ b/dlls/user32/cursoricon.c
+@@ -765,12 +765,32 @@ done:
+     return alpha;
+ }
+ 
++/* Average each channel independently. BLACKONWHITE would combine the samples
++ * with AND, and the DIB HALFTONE path drops alpha. */
++static void halve_bgra_pixels( const BYTE *pixels, BYTE *resized, int width, int height )
++{
++    SIZE_T stride = (SIZE_T)width * 4;
++    int x, y, channel;
++
++    for (y = 0; y < height; y++)
++    {
++        const BYTE *top = pixels + 4 * y * stride;
++        const BYTE *bottom = top + 2 * stride;
++        BYTE *out = resized + y * stride;
++
++        for (x = 0; x < width; x++, top += 8, bottom += 8, out += 4)
++            for (channel = 0; channel < 4; channel++)
++                out[channel] = (top[channel] + top[channel + 4] + bottom[channel] + bottom[channel + 4]) / 4;
++    }
++}
++
+ static BOOL create_icon_frame( const BITMAPINFO *bmi, DWORD maxsize, POINT hotspot, BOOL is_icon,
+                                INT width, INT height, UINT flags, struct cursoricon_frame *frame )
+ {
+     DWORD size, color_size, mask_size, compr;
+     const void *color_bits, *mask_bits;
+     void *alpha_mask_bits = NULL;
++    BYTE *resized_color_bits = NULL;
+     LONG bmi_width, bmi_height;
+     BITMAPINFO *bmi_copy;
+     BOOL do_stretch;
+@@ -873,16 +893,40 @@ static BOOL create_icon_frame( const BITMAPINFO *bmi, DWORD maxsize, POINT hotsp
+     }
+     else
+     {
++        const BITMAPINFO *color_bmi = bmi_copy;
++        const void *frame_color_bits = color_bits;
++        LONG color_width = bmi_width, color_height = bmi_height;
++        BITMAPINFO resized_bmi = {0};
++
+         if (!(frame->mask = CreateBitmap( width, height, 1, 1, NULL ))) goto done;
+         if (!(frame->color = create_color_bitmap( width, height ))) goto done;
++
++        if (!is_icon && bpp == 32 && compr == BI_RGB &&
++            bmi_copy->bmiHeader.biSize == sizeof(BITMAPINFOHEADER) && width > 0 && height > 0 &&
++            bmi_width / 2 == width && !(bmi_width % 2) && bmi_height / 2 == height && !(bmi_height % 2) &&
++            (ULONGLONG)width * height <= MAXDWORD / 16 && color_size == (SIZE_T)width * height * 16 &&
++            (resized_color_bits = HeapAlloc( GetProcessHeap(), 0, color_size / 4 )))
++        {
++            halve_bgra_pixels( color_bits, resized_color_bits, width, height );
++            resized_bmi.bmiHeader = bmi_copy->bmiHeader;
++            resized_bmi.bmiHeader.biWidth = color_width = width;
++            resized_bmi.bmiHeader.biHeight = color_height = height;
++            resized_bmi.bmiHeader.biSizeImage = color_size / 4;
++            resized_bmi.bmiHeader.biClrUsed = 0;
++            resized_bmi.bmiHeader.biClrImportant = 0;
++            color_bmi = &resized_bmi;
++            frame_color_bits = resized_color_bits;
++            TRACE_(cursor)( "Averaged color cursor resource %ldx%ld to %dx%d.\n", bmi_width, bmi_height, width, height );
++        }
++
+         SelectObject( hdc, frame->color );
+         StretchDIBits( hdc, 0, 0, width, height,
+-                       0, 0, bmi_width, bmi_height,
+-                       color_bits, bmi_copy, DIB_RGB_COLORS, SRCCOPY );
++                       0, 0, color_width, color_height,
++                       frame_color_bits, color_bmi, DIB_RGB_COLORS, SRCCOPY );
+ 
+         if (bmi_has_alpha( bmi_copy, color_bits ))
+         {
+-            frame->alpha = create_alpha_bitmap( frame->color, bmi_copy, color_bits );
++            frame->alpha = create_alpha_bitmap( frame->color, color_bmi, frame_color_bits );
+             if (!mask_size)  /* generate mask from alpha */
+             {
+                 LONG x, y, dst_stride = ((bmi_width + 31) / 8) & ~3;
+@@ -942,6 +986,7 @@ done:
+     DeleteDC( hdc );
+     HeapFree( GetProcessHeap(), 0, bmi_copy );
+     HeapFree( GetProcessHeap(), 0, alpha_mask_bits );
++    HeapFree( GetProcessHeap(), 0, resized_color_bits );
+     return ret;
+ }
+ 
+@@ -2198,6 +2243,46 @@ HANDLE WINAPI LoadImageW( HINSTANCE hinst, LPCWSTR name, UINT type,
+ }
+ 
+ 
++static HBITMAP halve_color_cursor_bitmap( HBITMAP src, int width, int height )
++{
++    BITMAP src_bitmap;
++    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), 0, 0, 1, 32, BI_RGB}};
++    SIZE_T stride, size;
++    BYTE *pixels;
++    void *resized;
++    HBITMAP result = 0;
++    HDC dc;
++
++    if (width <= 0 || height <= 0 || (SIZE_T)height > MAXDWORD / 16 / width) return 0;
++    if (!GetObjectW( src, sizeof(src_bitmap), &src_bitmap ) || src_bitmap.bmBitsPixel != 32 ||
++        src_bitmap.bmWidth % 2 || src_bitmap.bmHeight % 2 ||
++        src_bitmap.bmWidth / 2 != width || src_bitmap.bmHeight / 2 != height) return 0;
++
++    stride = (SIZE_T)width * 4;
++    size = stride * height;
++    if (!(pixels = HeapAlloc( GetProcessHeap(), 0, 4 * size ))) return 0;
++    if (!(dc = CreateCompatibleDC( 0 ))) goto done;
++
++    info.bmiHeader.biWidth = src_bitmap.bmWidth;
++    info.bmiHeader.biHeight = -src_bitmap.bmHeight;
++    if (GetDIBits( dc, src, 0, src_bitmap.bmHeight, pixels, &info, DIB_RGB_COLORS ) != src_bitmap.bmHeight)
++        goto done;
++
++    info.bmiHeader.biWidth = width;
++    info.bmiHeader.biHeight = -height;
++    info.bmiHeader.biSizeImage = size;
++    if (!(result = CreateDIBSection( dc, &info, DIB_RGB_COLORS, &resized, NULL, 0 ))) goto done;
++
++    halve_bgra_pixels( pixels, resized, width, height );
++    TRACE_(cursor)( "Averaged color cursor CopyImage %ldx%ld to %dx%d.\n",
++                    src_bitmap.bmWidth, src_bitmap.bmHeight, width, height );
++
++done:
++    if (dc) DeleteDC( dc );
++    HeapFree( GetProcessHeap(), 0, pixels );
++    return result;
++}
++
+ /* StretchBlt from src to dest; helper for CopyImage(). */
+ static void stretch_bitmap( HBITMAP dst, HBITMAP src, int dst_width, int dst_height, int src_width, int src_height )
+ {
+@@ -2461,15 +2546,20 @@ HANDLE WINAPI CopyImage( HANDLE hnd, UINT type, INT desiredx,
+             {
+                 if (icon_info.hbmColor)
+                 {
+-                    if (!(info.hbmColor = create_color_bitmap( desiredx, desiredy )))
++                    info.hbmColor = type == IMAGE_CURSOR && !info.fIcon ?
++                        halve_color_cursor_bitmap( icon_info.hbmColor, desiredx, desiredy ) : 0;
++                    if (!info.hbmColor)
+                     {
+-                        DeleteObject( icon_info.hbmColor );
+-                        DeleteObject( icon_info.hbmMask );
+-                        if (resource_icon) DestroyIcon( resource_icon );
+-                        return 0;
++                        if (!(info.hbmColor = create_color_bitmap( desiredx, desiredy )))
++                        {
++                            DeleteObject( icon_info.hbmColor );
++                            DeleteObject( icon_info.hbmMask );
++                            if (resource_icon) DestroyIcon( resource_icon );
++                            return 0;
++                        }
++                        stretch_bitmap( info.hbmColor, icon_info.hbmColor, desiredx, desiredy,
++                                        width, height );
+                     }
+-                    stretch_bitmap( info.hbmColor, icon_info.hbmColor, desiredx, desiredy,
+-                                    width, height );
+ 
+                     if (!(info.hbmMask = CreateBitmap( desiredx, desiredy, 1, 1, NULL )))
+                     {
