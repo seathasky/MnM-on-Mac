@@ -72,8 +72,9 @@ struct WinePaths {
         (try? String(contentsOf: runtime.appendingPathComponent("runtime-version.txt"), encoding: .utf8)) == WineRuntime.version
     }
     var librariesInstalled: Bool {
-        librariesPresent &&
-        (try? String(contentsOf: libraries.appendingPathComponent(".mnm-support-version"), encoding: .utf8)) == WineRuntime.supportVersion
+        guard librariesPresent,
+              let version = try? String(contentsOf: libraries.appendingPathComponent(".mnm-support-version"), encoding: .utf8) else { return false }
+        return WineRuntime.isSupportVersion(version)
     }
     var librariesPresent: Bool {
         FileManager.default.fileExists(atPath: libraries.appendingPathComponent("libinotify.0.dylib").path)
@@ -83,7 +84,7 @@ struct WinePaths {
         return required.allSatisfy { FileManager.default.fileExists(atPath: dxvk.appendingPathComponent($0).path) } &&
         (try? String(contentsOf: dxvk.appendingPathComponent("version.txt"), encoding: .utf8)) == "dxvk-macos-1.10.3"
     }
-    var d3dMetalInstalled: Bool {
+    var installedD3DMetalVersion: String? {
         let required = [
             "wine/x86_64-windows/d3d11.dll",
             "wine/x86_64-windows/d3d12.dll",
@@ -93,10 +94,12 @@ struct WinePaths {
             "external/libd3dshared.dylib",
             "external/D3DMetal.framework/Versions/A/D3DMetal"
         ]
-        let installedVersion = try? String(contentsOf: d3dMetal.appendingPathComponent("version.txt"), encoding: .utf8)
-        return required.allSatisfy { FileManager.default.fileExists(atPath: d3dMetal.appendingPathComponent($0).path) } &&
-        installedVersion == WineRuntime.d3dMetalVersion
+        guard let version = try? String(contentsOf: d3dMetal.appendingPathComponent("version.txt"), encoding: .utf8),
+              version == WineRuntime.d3dMetalVersion || WineRuntime.isSupportVersion(version),
+              required.allSatisfy({ FileManager.default.fileExists(atPath: d3dMetal.appendingPathComponent($0).path) }) else { return nil }
+        return version
     }
+    var d3dMetalInstalled: Bool { installedD3DMetalVersion != nil }
     var installed: Bool { engineInstalled && librariesInstalled }
     var initialized: Bool {
         installed && FileManager.default.fileExists(atPath: prefix.appendingPathComponent("system.reg").path) &&
@@ -127,6 +130,10 @@ enum WineRuntime {
     static let version = "sikarugir-10.0_6-dxmt-0.80"
     static let supportVersion = "Template-1.0.18"
     static let d3dMetalVersion = "d3dmetal-3.0-template-1.0.18"
+
+    static func isSupportVersion(_ version: String) -> Bool {
+        version.range(of: #"\ATemplate-[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil
+    }
 
     static func prepareGameEngine(paths: WinePaths, bundledUser32: URL) throws -> WinePaths {
         let user32 = "lib/wine/x86_64-windows/user32.dll"
@@ -344,7 +351,7 @@ enum WineRuntime {
     }
 
     private static func prepareD3DMetal(paths: WinePaths) throws {
-        guard paths.d3dMetalInstalled else {
+        guard let rendererVersion = paths.installedD3DMetalVersion else {
             throw PatcherSetupError.message("D3DMetal is not installed. Select it again from Graphics.")
         }
         try repairGraphicsPrefix(
@@ -353,7 +360,7 @@ enum WineRuntime {
             dllDirectory: paths.d3dMetal.appendingPathComponent("wine/x86_64-windows", isDirectory: true),
             dlls: ["dxgi.dll", "d3d11.dll"],
             marker: ".mnm-d3dmetal-ready",
-            version: "\(WineRuntime.version)|\(WineRuntime.d3dMetalVersion)"
+            version: "\(WineRuntime.version)|\(rendererVersion)"
         )
     }
 

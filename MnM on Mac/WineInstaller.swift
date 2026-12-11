@@ -14,8 +14,43 @@ struct RuntimeAsset {
     let sha256: String
     static let wine = RuntimeAsset(label: "Wine", url: URL(string: "https://github.com/Sikarugir-App/Engines/releases/download/v1.0/WS12WineSikarugir10.0_6.tar.xz")!, sha256: "9da7ee0cbf386522f3a9906943726d9c3c125dbbd9ab120e3cde80e88d6091b2")
     static let graphics = RuntimeAsset(label: "DXMT graphics", url: URL(string: "https://github.com/3Shain/dxmt/releases/download/v0.80/dxmt-v0.80-builtin.tar.gz")!, sha256: "8f260e36b5739e68f3bad613381441385c4dc7b85b78ba8de653d5a6a264529d")
-    static let libraries = RuntimeAsset(label: "Wine support libraries", url: URL(string: "https://github.com/Sikarugir-App/Template/releases/download/v1.0/Template-1.0.18.tar.xz")!, sha256: "00d1fcb66aebdef51981b26476a2fe8cd600c39552166f0e733f57272d9e97b3")
     static let dxvk = RuntimeAsset(label: "DXVK graphics", url: URL(string: "https://github.com/Gcenx/DXVK-macOS/releases/download/v1.10.3/dxvk-v1.10.3.tar.gz")!, sha256: "5644f5c02e8dc3e25171e6b7b5d16e927332b32136c6caf8e418e1192cc2e5d4")
+}
+
+struct SikarugirTemplate {
+    let version: String
+    let asset: RuntimeAsset
+    static let releaseURL = URL(string: "https://api.github.com/repos/Sikarugir-App/Template/releases/tags/v1.0")!
+
+    private struct Release: Decodable {
+        struct Asset: Decodable {
+            let name: String
+            let digest: String?
+        }
+        let assets: [Asset]
+    }
+
+    static func latest(in data: Data) throws -> Self {
+        let release = try JSONDecoder().decode(Release.self, from: data)
+        let newest = release.assets.filter {
+            $0.name.hasSuffix(".tar.xz") && WineRuntime.isSupportVersion(String($0.name.dropLast(7)))
+        }.max { $0.name.compare($1.name, options: .numeric) == .orderedAscending }
+        guard let newest, let digest = newest.digest,
+              digest.range(of: #"\Asha256:[a-f0-9]{64}\z"#, options: .regularExpression) != nil else {
+            throw PatcherSetupError.message("GitHub did not provide a checksum for the latest Sikarugir template.")
+        }
+        let url = URL(string: "https://github.com/Sikarugir-App/Template/releases/download/v1.0/")!
+            .appendingPathComponent(newest.name)
+        return Self(version: String(newest.name.dropLast(7)),
+                    asset: RuntimeAsset(label: "Wine support libraries", url: url, sha256: String(digest.dropFirst(7))))
+    }
+
+    static func resolve(in stage: URL, progress: @escaping (String) -> Void) throws -> Self {
+        let metadata = stage.appendingPathComponent("release.json")
+        progress("Checking for the current Sikarugir template…")
+        try RuntimeDownload(destination: metadata, label: "Sikarugir release information", progress: progress).fetch(releaseURL)
+        return try latest(in: Data(contentsOf: metadata))
+    }
 }
 
 struct DXVKInstaller {
@@ -74,14 +109,15 @@ struct D3DMetalInstaller {
         defer { try? manager.removeItem(at: stage) }
 
         let archive = stage.appendingPathComponent("support.tar.xz")
+        let template = try SikarugirTemplate.resolve(in: stage, progress: progress)
         progress("Downloading D3DMetal…")
-        try RuntimeDownload(destination: archive, label: "D3DMetal", progress: progress).fetch(RuntimeAsset.libraries.url)
+        try RuntimeDownload(destination: archive, label: "D3DMetal", progress: progress).fetch(template.asset.url)
         progress("Verifying D3DMetal…")
-        try WineInstaller.verify(archive, digest: RuntimeAsset.libraries.sha256)
-        try install(archive: archive, progress: progress)
+        try WineInstaller.verify(archive, digest: template.asset.sha256)
+        try install(archive: archive, templateVersion: template.version, progress: progress)
     }
 
-    func install(archive: URL, progress: @escaping (String) -> Void) throws {
+    func install(archive: URL, templateVersion: String, progress: @escaping (String) -> Void) throws {
         if paths.d3dMetalInstalled { return }
         let manager = FileManager.default
         let stage = paths.runtime.appendingPathComponent(".d3dmetal-extract-\(UUID().uuidString)", isDirectory: true)
@@ -90,9 +126,10 @@ struct D3DMetalInstaller {
         progress("Installing D3DMetal…")
 
         let names = try NativePatcherInstaller.command("/usr/bin/tar", ["-tf", archive.path]).split(separator: "\n").map(String.init)
-        let suffix = ".app/Contents/Frameworks/renderer/d3dmetal/"
+        let suffixes = ["Frameworks", "SharedSupport"].map { ".app/Contents/\($0)/renderer/d3dmetal/" }
         let roots = Set(names.compactMap { name -> String? in
-            guard let range = name.range(of: suffix), !name.hasPrefix("/"), !name.split(separator: "/").contains("..") else { return nil }
+            guard !name.hasPrefix("/"), !name.split(separator: "/").contains(".."),
+                  let range = suffixes.lazy.compactMap({ name.range(of: $0) }).first else { return nil }
             return String(name[..<range.upperBound])
         })
         guard roots.count == 1, let root = roots.first else {
@@ -115,7 +152,7 @@ struct D3DMetalInstaller {
             throw PatcherSetupError.message("The support package contains an incomplete D3DMetal installation.")
         }
         try WineInstaller.clearRuntimeQuarantine(extracted)
-        try WineRuntime.d3dMetalVersion.write(to: extracted.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
+        try templateVersion.write(to: extracted.appendingPathComponent("version.txt"), atomically: true, encoding: .utf8)
 
         try manager.createDirectory(at: paths.d3dMetal.deletingLastPathComponent(), withIntermediateDirectories: true)
         if manager.fileExists(atPath: paths.d3dMetal.path) {
@@ -142,8 +179,9 @@ final class RuntimeDownload: NSObject, URLSessionDownloadDelegate, @unchecked Se
         self.destination = destination; self.label = label; self.progress = progress
     }
     static func allowed(_ url: URL) -> Bool {
-        url.scheme == "https" && ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(url.host ?? "") &&
-        (url.port == nil || url.port == 443) && url.user == nil && url.password == nil
+        url == SikarugirTemplate.releaseURL ||
+        (url.scheme == "https" && ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(url.host ?? "") &&
+         (url.port == nil || url.port == 443) && url.user == nil && url.password == nil)
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -226,14 +264,14 @@ struct WineInstaller {
             try manager.createDirectory(at: stage, withIntermediateDirectories: false)
             defer { try? manager.removeItem(at: stage) }
             let archive = stage.appendingPathComponent("support.tar.xz")
-            let asset = RuntimeAsset.libraries
-            try fetch(asset, archive)
-            progress("Installing Wine support libraries…")
-            try installLibraries(archive)
+            let template = try SikarugirTemplate.resolve(in: stage, progress: progress)
+            try fetch(template.asset, archive)
             // The support archive also contains the recommended D3DMetal
             // graphics layer. Install it during first-time setup so Play is
             // ready immediately instead of requiring a second download.
-            try D3DMetalInstaller(paths: paths).install(archive: archive, progress: progress)
+            try D3DMetalInstaller(paths: paths).install(archive: archive, templateVersion: template.version, progress: progress)
+            progress("Installing Wine support libraries…")
+            try installLibraries(archive, templateVersion: template.version)
         }
         // Downloads are checksum-verified before extraction. Quarantine can
         // survive extraction/copying and otherwise block their unsigned dylibs.
@@ -262,7 +300,7 @@ struct WineInstaller {
         }
     }
 
-    func installLibraries(_ archive: URL) throws {
+    func installLibraries(_ archive: URL, templateVersion: String) throws {
         let manager = FileManager.default
         let names = try NativePatcherInstaller.command("/usr/bin/tar", ["-tf", archive.path]).split(separator: "\n").map(String.init)
         let roots = Set(names.compactMap { name -> String? in
@@ -287,7 +325,7 @@ struct WineInstaller {
             throw PatcherSetupError.message("Wine's required libinotify.0.dylib is missing from the support archive.")
         }
         try Self.validateLinks(in: extracted)
-        try WineRuntime.supportVersion.write(to: extracted.appendingPathComponent(".mnm-support-version"), atomically: true, encoding: .utf8)
+        try templateVersion.write(to: extracted.appendingPathComponent(".mnm-support-version"), atomically: true, encoding: .utf8)
         if manager.fileExists(atPath: paths.libraries.path) {
             let backup = paths.runtime.appendingPathComponent("Frameworks.previous-\(UUID().uuidString)")
             try manager.moveItem(at: paths.libraries, to: backup)
